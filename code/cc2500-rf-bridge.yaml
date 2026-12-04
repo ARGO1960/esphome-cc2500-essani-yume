@@ -1,0 +1,285 @@
+esphome:
+  name: cc2500-rf-bridge
+  friendly_name: CC2500 RF Bridge
+  on_boot:
+    priority: 100
+    then:
+      - script.execute:
+          id: init_cc2500
+          freq_khz: 2452000
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: "VERVANG_DOOR_JE_EIGEN_API_KEY"
+
+ota:
+  - platform: esphome
+
+spi:
+  clk_pin: GPIO4
+  mosi_pin: GPIO7
+  miso_pin: GPIO2
+
+i2c:
+  sda: GPIO5
+  scl: GPIO6
+  scan: false
+
+font:
+  - file: "gfonts://Roboto"
+    id: oled_font
+    size: 10
+
+globals:
+  - id: show_wifi_info
+    type: bool
+    initial_value: 'false'
+
+binary_sensor:
+  - platform: status
+    id: wifi_status
+    internal: true
+
+sensor:
+  - platform: wifi_signal
+    id: wifi_dbm
+    name: "CC2500 RF Bridge WiFi Signaal"
+    update_interval: 60s
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: wifi_ip
+      name: "CC2500 RF Bridge IP"
+    ssid:
+      id: wifi_ssid_name
+      name: "CC2500 RF Bridge Netwerk"
+
+display:
+  - platform: ssd1306_i2c
+    id: oled_display
+    model: "SH1106 128x64"
+    address: 0x3C
+    offset_x: 26
+    offset_y: 40
+    update_interval: 500ms
+    setup_priority: -100
+    lambda: |-
+      it.rectangle(0, 0, 72, 40);
+      if (id(show_wifi_info)) {
+        if (id(wifi_status).state) {
+          it.printf(3, 2, id(oled_font), "%.10s", id(wifi_ssid_name).state.c_str());
+          it.printf(3, 14, id(oled_font), "RSSI: %.0f dB", id(wifi_dbm).state);
+          std::string ip = id(wifi_ip).state;
+          size_t dot = ip.find('.', ip.find('.') + 1);
+          it.printf(3, 26, id(oled_font), "IP:%s", dot != std::string::npos ? ip.substr(dot).c_str() : ip.c_str());
+        } else {
+          it.print(3, 2, id(oled_font), "WiFi Status");
+          it.print(3, 14, id(oled_font), "Niet verb.");
+        }
+      } else {
+        it.print(3, 2, id(oled_font), "YUME Kasten");
+        it.printf(3, 14, id(oled_font), "TV: %s", id(yume_tv).current_values.is_on() ? "AAN" : "UIT");
+        it.printf(3, 26, id(oled_font), "DR: %s", id(yume_dressoir).current_values.is_on() ? "AAN" : "UIT");
+      }
+
+spi_device:
+  - id: cc2500_spi
+    cs_pin: GPIO10
+    data_rate: 1MHz
+    spi_mode: 0
+
+script:
+  - id: show_wifi_screen
+    mode: restart
+    then:
+      - lambda: 'id(show_wifi_info) = true;'
+      - component.update: oled_display
+      - delay: 10s
+      - lambda: 'id(show_wifi_info) = false;'
+
+  - id: init_cc2500
+    parameters:
+      freq_khz: uint32_t
+    then:
+      - lambda: |-
+          auto write_reg = [&](uint8_t reg, uint8_t val) {
+            id(cc2500_spi).enable();
+            id(cc2500_spi).transfer_byte(reg);
+            id(cc2500_spi).transfer_byte(val);
+            id(cc2500_spi).disable();
+          };
+          auto strobe = [&](uint8_t cmd) {
+            id(cc2500_spi).enable();
+            uint8_t status = id(cc2500_spi).transfer_byte(cmd);
+            id(cc2500_spi).disable();
+            return status;
+          };
+
+          strobe(0x30);
+          delay(5);
+
+          uint32_t f_reg = ((uint64_t)freq_khz * 65536ULL) / 26000ULL;
+          write_reg(0x0D, (f_reg >> 16) & 0xFF);
+          write_reg(0x0E, (f_reg >> 8) & 0xFF);
+          write_reg(0x0F, f_reg & 0xFF);
+
+          write_reg(0x02, 0x06);
+          write_reg(0x04, 0x6B);
+          write_reg(0x05, 0x7D);
+          write_reg(0x06, 0x12);
+          write_reg(0x07, 0x00);
+          write_reg(0x08, 0x00);
+          write_reg(0x10, 0x3C);
+          write_reg(0x11, 0x3B);
+          write_reg(0x12, 0x12);
+          write_reg(0x13, 0x72);
+          write_reg(0x15, 0x47);
+          write_reg(0x17, 0x00);
+          write_reg(0x18, 0x18);
+          write_reg(0x1B, 0x43);
+          write_reg(0x1C, 0x00);
+          write_reg(0x1D, 0x91);
+          write_reg(0x21, 0xB6);
+          write_reg(0x22, 0x10);
+
+          id(cc2500_spi).enable();
+          id(cc2500_spi).transfer_byte(0x7E);
+          id(cc2500_spi).transfer_byte(0xFF);
+          id(cc2500_spi).disable();
+
+          strobe(0x36);
+          strobe(0x33);
+          delay(2);
+
+  - id: send_yume_pkt
+    parameters:
+      repeats: int
+      b7: uint8_t
+      b8: uint8_t
+      b9: uint8_t
+      b14: uint8_t
+      b15: uint8_t
+      b16: uint8_t
+      b17: uint8_t
+    then:
+      - lambda: |-
+          auto strobe = [&](uint8_t cmd_b) {
+            id(cc2500_spi).enable();
+            id(cc2500_spi).transfer_byte(cmd_b);
+            id(cc2500_spi).disable();
+          };
+          auto read_status = [&](uint8_t reg) {
+            id(cc2500_spi).enable();
+            id(cc2500_spi).transfer_byte(reg | 0xC0);
+            uint8_t val = id(cc2500_spi).transfer_byte(0x00);
+            id(cc2500_spi).disable();
+            return val;
+          };
+
+          uint8_t pkt[18] = {
+            0x91, 0x71, 0xAA, 0x10, 0x01, 0x00,
+            0x50, b7,   b8,   b9,   0x00, 0x8A,
+            0x00, 0x34, b14,  b15,  b16,  b17
+          };
+          for (int rep = 0; rep < repeats; rep++) {
+            strobe(0x36);
+            strobe(0x3B);
+            id(cc2500_spi).enable();
+            id(cc2500_spi).transfer_byte(0x7F);
+            for (int i = 0; i < 18; i++) {
+              id(cc2500_spi).transfer_byte(pkt[i]);
+            }
+            id(cc2500_spi).disable();
+            strobe(0x35);
+            for (int w = 0; w < 30; w++) {
+              if ((read_status(0x35) & 0x1F) == 0x01) break;
+              delay(1);
+            }
+            delay(10);
+          }
+
+output:
+  - platform: template
+    id: yume_tv_out
+    type: binary
+    write_action:
+      - if:
+          condition:
+            lambda: 'return state;'
+          then:
+            - script.execute: {id: send_yume_pkt, repeats: 4, b7: 0x05, b8: 0xA5, b9: 0xE1, b14: 0x14, b15: 0x05, b16: 0x00, b17: 0x6D}
+          else:
+            - script.execute: {id: send_yume_pkt, repeats: 4, b7: 0x05, b8: 0xA5, b9: 0xD2, b14: 0x15, b15: 0x37, b16: 0x32, b17: 0xC3}
+
+  - platform: template
+    id: yume_dressoir_out
+    type: binary
+    write_action:
+      - if:
+          condition:
+            lambda: 'return state;'
+          then:
+            - script.execute: {id: send_yume_pkt, repeats: 4, b7: 0x04, b8: 0xFF, b9: 0xE1, b14: 0x2E, b15: 0x64, b16: 0x60, b17: 0x9F}
+          else:
+            - script.execute: {id: send_yume_pkt, repeats: 4, b7: 0x04, b8: 0xFF, b9: 0xD2, b14: 0x29, b15: 0x50, b16: 0x54, b17: 0x6B}
+
+light:
+  - platform: binary
+    id: yume_tv
+    name: "YUME TV-Kast"
+    output: yume_tv_out
+
+  - platform: binary
+    id: yume_dressoir
+    name: "YUME Dressoir"
+    output: yume_dressoir_out
+
+button:
+  - platform: template
+    name: "YUME TV-Kast Max (100%)"
+    on_press:
+      - script.execute: {id: send_yume_pkt, repeats: 4, b7: 0x05, b8: 0xA5, b9: 0xC5, b14: 0x85, b15: 0xB0, b16: 0xB5, b17: 0x22}
+
+  - platform: template
+    name: "YUME TV-Kast Min (10%)"
+    on_press:
+      - script.execute: {id: send_yume_pkt, repeats: 4, b7: 0x05, b8: 0xA5, b9: 0xC6, b14: 0x87, b15: 0xB1, b16: 0xB4, b17: 0x25}
+
+  - platform: template
+    name: "YUME Dressoir Max (100%)"
+    on_press:
+      - script.execute: {id: send_yume_pkt, repeats: 4, b7: 0x04, b8: 0xFF, b9: 0xC5, b14: 0x36, b15: 0x58, b16: 0x5C, b17: 0x7B}
+
+  - platform: template
+    name: "YUME Dressoir Min (10%)"
+    on_press:
+      - script.execute: {id: send_yume_pkt, repeats: 4, b7: 0x04, b8: 0xFF, b9: 0xC6, b14: 0x4D, b15: 0x20, b16: 0x24, b17: 0x23}
+
+  - platform: template
+    name: "Toon WiFi Info op Scherm"
+    on_press:
+      - script.execute: show_wifi_screen
+
+interval:
+  - interval: 100ms
+    then:
+      - lambda: |-
+          static bool last_btn = true;
+          bool btn = (gpio_get_level(GPIO_NUM_9) == 1);
+          if (!btn && last_btn) {
+            id(show_wifi_screen)->execute();
+          }
+          last_btn = btn;
